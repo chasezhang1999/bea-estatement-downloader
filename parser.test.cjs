@@ -1,0 +1,71 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const {
+  cleanText,
+  sanitizeFilenamePart,
+  parseDateLabel,
+  extractYearText,
+  extractResultYear,
+  formatAccountPrefix,
+  createFilenameAllocator,
+  isPdfBuffer,
+} = require('./bea-estatement-downloader.user.js');
+
+test('parseDateLabel handles BEA Chinese and English date strings', () => {
+  assert.equal(parseDateLabel('2026年11月5日'), '2026-11-05');
+  assert.equal(parseDateLabel('2026年9月5日'), '2026-09-05');
+  assert.equal(parseDateLabel('2026年11月'), '2026-11');
+  assert.equal(parseDateLabel('05 Nov 2026'), '2026-11-05');
+  assert.equal(parseDateLabel('Nov 5, 2026'), '2026-11-05');
+  assert.equal(parseDateLabel('05/11/2026'), '2026-11-05');
+  assert.equal(parseDateLabel('2026/11/5'), '2026-11-05');
+});
+
+test('extractYearText and extractResultYear parse filter years and summary line', () => {
+  assert.equal(extractYearText('2026'), '2026');
+  assert.equal(extractYearText(' 2025年 '), '2025');
+  assert.equal(extractYearText('全部'), null);
+  assert.equal(extractResultYear('顯示2026共11條結果'), '2026');
+  assert.equal(extractResultYear('Showing 2025 total 12 results'), '2025');
+});
+
+test('formatAccountPrefix combines account name and number cleanly without duplication', () => {
+  assert.equal(
+    formatAccountPrefix('顯卓理財戶口', '015-000-00-00000-0'),
+    '顯卓理財戶口 015-000-00-00000-0'
+  );
+  assert.equal(
+    formatAccountPrefix('顯卓理財戶口 015-000-00-00000-0', '015-000-00-00000-0'),
+    '顯卓理財戶口 015-000-00-00000-0'
+  );
+  assert.equal(formatAccountPrefix('', ''), 'BEA_Account');
+});
+
+test('createFilenameAllocator builds clean names and deduplicates same-day advices', () => {
+  const next = createFilenameAllocator();
+  assert.equal(
+    next('顯卓理財戶口 015-000-00-00000-0', '2026-11-05', '結單'),
+    '顯卓理財戶口 015-000-00-00000-0_2026-11-05_結單.pdf'
+  );
+  assert.equal(
+    next('顯卓理財戶口 015-000-00-00000-0', '2026-11-05', '轉賬/通知書'),
+    '顯卓理財戶口 015-000-00-00000-0_2026-11-05_轉賬-通知書.pdf'
+  );
+  assert.equal(
+    next('顯卓理財戶口 015-000-00-00000-0', '2026-11-05', '轉賬/通知書'),
+    '顯卓理財戶口 015-000-00-00000-0_2026-11-05_轉賬-通知書_2.pdf'
+  );
+});
+
+test('isPdfBuffer verifies %PDF- magic header and rejects non-PDF data', () => {
+  const pdfBuf = Uint8Array.from(Buffer.from('%PDF-1.7\n...')).buffer;
+  const jsonBuf = Uint8Array.from(Buffer.from('{"error":"timeout"}')).buffer;
+  assert.equal(isPdfBuffer(pdfBuf), true);
+  assert.equal(isPdfBuffer(jsonBuf), false);
+  assert.equal(isPdfBuffer(new ArrayBuffer(3)), false);
+});
+
+test('cleanText and sanitizeFilenamePart strip illegal chars', () => {
+  assert.equal(cleanText('  World\u00a0Card  '), 'World Card');
+  assert.equal(sanitizeFilenamePart('A/B:C*D?'), 'A-B-C-D');
+});
