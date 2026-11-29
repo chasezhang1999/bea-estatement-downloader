@@ -1,12 +1,17 @@
 // ==UserScript==
 // @name         东亚银行电子结单批量下载
 // @namespace    chase.bea-estatement-downloader
-// @version      0.2.0
-// @description  在东亚银行（BEA Online）「查阅电子结单/电子通知书」页面批量串行下载 PDF，支持跨年份下载、一键下载最新与全部账户各自最新结单；并解除登录页右键/粘贴限制及修正 Bitwarden 自动填充属性。
+// @version      0.3.0
+// @description  在东亚银行（BEA Online）「查阅电子结单/电子通知书」页面批量串行下载 PDF，支持跨年份下载、下载最新与全部账户最新、登录后直达结单页、关联个人账单站自动标重只勾选未上传，以及登录页 Bitwarden 自动填充兼容。
 // @license      MIT
 // @match        https://online.hkbea.com/onlinebanking/*
 // @run-at       document-start
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        unsafeWindow
+// @connect      *
 // @homepageURL  https://github.com/chasezhang1999/bea-estatement-downloader
 // @supportURL   https://github.com/chasezhang1999/bea-estatement-downloader/issues
 // @updateURL    https://raw.githubusercontent.com/chasezhang1999/bea-estatement-downloader/main/bea-estatement-downloader.user.js
@@ -24,6 +29,10 @@
   const MAX_CONSECUTIVE_ERRORS = 2;
   const STYLE_ID = 'bea-dl-style';
   const BAR_ID = 'bea-dl-bar';
+  const FLOAT_ID = 'bea-dl-float';
+  const STORAGE_AUTO_JUMP = 'bea_dl_auto_jump';
+  const SESSION_AUTO_JUMPED = 'bea_dl_auto_jumped';
+  const GM_CARDS_SITE_URL = 'cardsSiteUrl';
 
   const EN_MONTHS = {
     jan: '01', january: '01',
@@ -165,6 +174,58 @@
     return `${yearsWithData[0]}–${yearsWithData[yearsWithData.length - 1]}，共 ${yearsWithData.length} 年`;
   }
 
+  function extractLast4Digits(text) {
+    const matches = String(text || '').match(/\d{4,}/g);
+    if (!matches || matches.length === 0) return '';
+    return matches[matches.length - 1].slice(-4);
+  }
+
+  function normalizeCardsSiteUrl(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    try {
+      const u = new URL(withProto);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+      return u.origin;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function buildUploadedIndex(statementsObj) {
+    const exactKeys = new Set();
+    const ymKeys = new Set();
+    let count = 0;
+    for (const st of Object.values(statementsObj || {})) {
+      if (!st || st.x) continue;
+      const digits = extractLast4Digits(st.digits);
+      const dm = String(st.statementDate || '').match(/(20\d{2}-\d{2})(?:-(\d{2}))?/);
+      if (!digits || !dm) continue;
+      const ym = dm[1];
+      ymKeys.add(`${digits}|${ym}`);
+      if (dm[2]) exactKeys.add(`${digits}|${ym}-${dm[2]}`);
+      count++;
+    }
+    return { exactKeys, ymKeys, count };
+  }
+
+  function isStatementDocType(docType) {
+    const t = cleanText(docType);
+    return !t || /结单|結單|statement/i.test(t);
+  }
+
+  function isUploadedInIndex(index, accountLabel, dateStr, docType = '') {
+    if (!index || index.count === 0 || !isStatementDocType(docType)) return false;
+    const digits = extractLast4Digits(accountLabel);
+    if (!digits) return false;
+    const m = String(dateStr || '').match(/(20\d{2}-\d{2})(?:-(\d{2}))?/);
+    if (!m) return false;
+    const ym = m[1];
+    if (m[2] && index.exactKeys.has(`${digits}|${ym}-${m[2]}`)) return true;
+    return index.ymKeys.has(`${digits}|${ym}`);
+  }
+
   // Export pure helpers for Node.js unit tests without affecting browser runtime.
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
@@ -179,37 +240,95 @@
       isConfirmButtonLabel,
       listMatchesYear,
       formatYearsSummary,
+      extractLast4Digits,
+      normalizeCardsSiteUrl,
+      buildUploadedIndex,
+      isStatementDocType,
+      isUploadedInIndex,
     };
     return;
   }
 
+  const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+  function gmGet(key, fallback = '') {
+    try {
+      return typeof GM_getValue === 'function' ? GM_getValue(key, fallback) : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function gmSet(key, value) {
+    try {
+      if (typeof GM_setValue === 'function') GM_setValue(key, value);
+    } catch (_) {}
+  }
+
+  function fetchCardsUploadedIndex(siteUrl) {
+    return new Promise((resolve) => {
+      if (!siteUrl || typeof GM_xmlhttpRequest !== 'function') {
+        resolve({ ok: false, reason: 'unconfigured' });
+        return;
+      }
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: `${siteUrl}/api/state`,
+        anonymous: false,
+        timeout: 10000,
+        onload(res) {
+          if (res.status === 401 || res.status === 403) {
+            resolve({ ok: false, authRequired: true });
+            return;
+          }
+          if (res.status < 200 || res.status >= 300) {
+            resolve({ ok: false, reason: `HTTP ${res.status}` });
+            return;
+          }
+          try {
+            const parsed = JSON.parse(res.responseText);
+            resolve({ ok: true, index: buildUploadedIndex(parsed?.data?.statements || {}) });
+          } catch (_) {
+            resolve({ ok: false, reason: '解析失败' });
+          }
+        },
+        onerror() { resolve({ ok: false, reason: '连接失败' }); },
+        ontimeout() { resolve({ ok: false, reason: '超时' }); },
+      });
+    });
+  }
+
   // ---------------------------------------------------------------------------
   // Runtime hooks: passively observe BEA XHR list/pdf calls, and intercept
-  // window.open + URL.createObjectURL ONLY while a batch download is capturing.
+  // pageWin.open + pageWin.URL.createObjectURL ONLY while capturing.
   // ---------------------------------------------------------------------------
   const runtime = {
-    origOpen: window.open.bind(window),
-    origCreateObjectURL: URL.createObjectURL.bind(URL),
-    origRevokeObjectURL: URL.revokeObjectURL.bind(URL),
+    origOpen: pageWin.open.bind(pageWin),
+    origCreateObjectURL: pageWin.URL.createObjectURL.bind(pageWin.URL),
+    origRevokeObjectURL: pageWin.URL.revokeObjectURL.bind(pageWin.URL),
     blobCache: new Map(), // blobUrl -> Blob
     listSeq: 0,
     listWaiters: new Set(),
     activeCapture: null,
   };
 
+  function isBlobLike(obj) {
+    return Boolean(obj && (obj instanceof pageWin.Blob || obj instanceof Blob || (typeof obj.size === 'number' && typeof obj.slice === 'function')));
+  }
+
   function installRuntimeHooks() {
-    if (window.__beaDlHooksInstalled) return;
-    window.__beaDlHooksInstalled = true;
+    if (pageWin.__beaDlHooksInstalled) return;
+    pageWin.__beaDlHooksInstalled = true;
 
-    const origXhrOpen = XMLHttpRequest.prototype.open;
-    const origXhrSend = XMLHttpRequest.prototype.send;
+    const origXhrOpen = pageWin.XMLHttpRequest.prototype.open;
+    const origXhrSend = pageWin.XMLHttpRequest.prototype.send;
 
-    XMLHttpRequest.prototype.open = function (method, url) {
+    pageWin.XMLHttpRequest.prototype.open = function (method, url) {
       this.__beaDlUrl = String(url || '');
       return origXhrOpen.apply(this, arguments);
     };
 
-    XMLHttpRequest.prototype.send = function () {
+    pageWin.XMLHttpRequest.prototype.send = function () {
       const url = this.__beaDlUrl || '';
       const isPdf = /operationType=.*\/pdf/i.test(url) || /\/pdf(\?|$)/i.test(url);
       const isList = !isPdf && /operationType=.*(List|list|Notification|Notice)/i.test(url);
@@ -237,9 +356,9 @@
       return origXhrSend.apply(this, arguments);
     };
 
-    URL.createObjectURL = function (obj) {
+    pageWin.URL.createObjectURL = function (obj) {
       const url = runtime.origCreateObjectURL(obj);
-      if (obj instanceof Blob) {
+      if (isBlobLike(obj)) {
         runtime.blobCache.set(url, obj);
         setTimeout(() => runtime.blobCache.delete(url), 60000);
         if (runtime.activeCapture) {
@@ -249,9 +368,9 @@
       return url;
     };
 
-    window.open = function () {
+    pageWin.open = function () {
       if (!runtime.activeCapture) {
-        return runtime.origOpen.apply(window, arguments);
+        return runtime.origOpen.apply(pageWin, arguments);
       }
       const capture = runtime.activeCapture;
       const handleUrl = (u) => {
@@ -283,7 +402,7 @@
 
       return {
         closed: false,
-        opener: window,
+        opener: pageWin,
         document: fakeDoc,
         focus() {},
         blur() {},
@@ -555,9 +674,58 @@
       }
       .bea-dl-tag.is-loading { color: #666; }
       .bea-dl-tag.is-ok { color: #157347; }
+      .bea-dl-tag.is-uploaded { color: #0f766e; }
       .bea-dl-tag.is-err { color: #b42318; }
+      #${BAR_ID} .bea-dl-link.is-warn {
+        border-color: #d97706;
+        color: #b45309;
+      }
+      #${BAR_ID} .bea-dl-opt {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        color: #555;
+        cursor: pointer;
+        user-select: none;
+        white-space: nowrap;
+      }
+      #${BAR_ID} .bea-dl-opt input {
+        margin: 0;
+        cursor: pointer;
+        accent-color: #d92708;
+      }
+      #${FLOAT_ID} {
+        position: fixed;
+        right: 20px;
+        bottom: 20px;
+        z-index: 9999;
+        display: flex;
+        align-items: center;
+        padding: 4px 6px;
+        background: #fff;
+        border: 1px solid #e4dfdc;
+        border-radius: 999px;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+      }
+      #${FLOAT_ID} button {
+        appearance: none;
+        border: 1px solid #d92708;
+        background: #d92708;
+        color: #fff;
+        font-size: 12px;
+        font-weight: 500;
+        padding: 4px 10px;
+        border-radius: 999px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      #${FLOAT_ID} button:hover {
+        background: #bc2006;
+        border-color: #bc2006;
+      }
     `;
-    document.head.appendChild(style);
+    (document.head || document.documentElement).appendChild(style);
   }
 
   function isOnLoginPage() {
@@ -569,6 +737,9 @@
 
   function enhanceLoginInputs() {
     if (!isOnLoginPage()) return;
+    try {
+      sessionStorage.removeItem(SESSION_AUTO_JUMPED);
+    } catch (_) {}
     if (document.oncontextmenu) document.oncontextmenu = null;
     if (document.body?.oncontextmenu) document.body.oncontextmenu = null;
 
@@ -594,16 +765,131 @@
   }
 
   function installLoginAutofillHelpers() {
-    if (window.__beaDlLoginHelpersInstalled) return;
-    window.__beaDlLoginHelpersInstalled = true;
+    if (pageWin.__beaDlLoginHelpersInstalled) return;
+    pageWin.__beaDlLoginHelpersInstalled = true;
 
     const allowEventOnLogin = (e) => {
       if (isOnLoginPage()) {
         e.stopImmediatePropagation();
       }
     };
-    window.addEventListener('contextmenu', allowEventOnLogin, true);
-    window.addEventListener('paste', allowEventOnLogin, true);
+    pageWin.addEventListener('contextmenu', allowEventOnLogin, true);
+    pageWin.addEventListener('paste', allowEventOnLogin, true);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Post-login auto-navigation to e-Statement page
+  // ---------------------------------------------------------------------------
+  let autoJumpInFlight = false;
+  let floatShortcutEl = null;
+
+  function isAutoJumpEnabled() {
+    try {
+      return localStorage.getItem(STORAGE_AUTO_JUMP) !== '0';
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function setAutoJumpEnabled(val) {
+    try {
+      localStorage.setItem(STORAGE_AUTO_JUMP, val ? '1' : '0');
+    } catch (_) {}
+    if (ui?.autoJumpCb) ui.autoJumpCb.checked = val;
+  }
+
+  function isTrulyVisible(el) {
+    if (!el || el.offsetParent === null) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 4 && r.height >= 4;
+  }
+
+  function findSidebarLink(regex) {
+    const candidates = document.querySelectorAll('a, li, div, span, p, button');
+    let best = null;
+    let bestScore = -1;
+    for (const el of candidates) {
+      if (el.children.length > 2 || !isTrulyVisible(el)) continue;
+      if (el.closest(`#${BAR_ID}, #${FLOAT_ID}`)) continue;
+      const text = cleanText(el.textContent);
+      if (!text || text.length > 40 || !regex.test(text)) continue;
+      let depth = 0;
+      for (let p = el.parentElement; p; p = p.parentElement) depth++;
+      const score = (el.children.length === 0 ? 1000 : 0) + depth;
+      if (score > bestScore) {
+        best = el;
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
+  function isLoggedInShellVisible() {
+    if (isOnLoginPage()) return false;
+    return Boolean(
+      findSidebarLink(/查[閱阅]電子結單|查[閱阅]电子结单|賬戶概覽|账户概览|Account\s*Overview/i) &&
+      findSidebarLink(/^(登出|Logout|Log\s*out)$/i)
+    );
+  }
+
+  async function goToEstatementPage() {
+    if (location.hash.includes('electronic-notification')) return true;
+    const link = findSidebarLink(/查[閱阅]電子結單|查[閱阅]电子结单|View\s*e-?Statement/i);
+    if (link) {
+      link.click();
+      for (let i = 0; i < 8; i++) {
+        await new Promise((r) => setTimeout(r, 80));
+        if (location.hash.includes('electronic-notification')) return true;
+      }
+    }
+    pageWin.location.hash = '#/account-service/electronic-notification';
+    return true;
+  }
+
+  function syncQuickShortcut() {
+    if (isOnLoginPage() || isOnNotificationPage() || !isLoggedInShellVisible()) {
+      if (floatShortcutEl?.isConnected) floatShortcutEl.remove();
+      return;
+    }
+
+    injectStyles();
+    if (!floatShortcutEl) {
+      floatShortcutEl = document.createElement('div');
+      floatShortcutEl.id = FLOAT_ID;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '直达电子结单';
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = '跳转中…';
+        try {
+          await goToEstatementPage();
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '直达电子结单';
+        }
+      });
+      floatShortcutEl.append(btn);
+    }
+    if (!floatShortcutEl.isConnected && document.body) {
+      document.body.append(floatShortcutEl);
+    }
+
+    if (isAutoJumpEnabled() && !autoJumpInFlight) {
+      let alreadyJumped = false;
+      try {
+        alreadyJumped = sessionStorage.getItem(SESSION_AUTO_JUMPED) === '1';
+      } catch (_) {}
+      if (!alreadyJumped) {
+        autoJumpInFlight = true;
+        try {
+          sessionStorage.setItem(SESSION_AUTO_JUMPED, '1');
+        } catch (_) {}
+        goToEstatementPage().finally(() => {
+          autoJumpInFlight = false;
+        });
+      }
+    }
   }
 
   function isOnNotificationPage() {
@@ -849,6 +1135,101 @@
   let abortController = null;
   let ui = null;
   let lastContextKey = '';
+  let uploadedIndex = null;
+  let cardsSyncState = 'idle'; // 'idle' | 'syncing' | 'ok' | 'auth' | 'error'
+  let cardsInitialSyncDone = false;
+
+  function updateCardsButton() {
+    if (!ui?.btnCards) return;
+    const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+    ui.btnCards.classList.remove('is-warn');
+    if (!siteUrl) {
+      ui.btnCards.textContent = '关联账单站';
+      ui.btnCards.title = '配置个人账单站地址，自动标出已入库结单并只勾选未上传项';
+      return;
+    }
+    if (cardsSyncState === 'syncing') {
+      ui.btnCards.textContent = '同步中…';
+      ui.btnCards.title = `正在读取 ${siteUrl}`;
+    } else if (cardsSyncState === 'auth') {
+      ui.btnCards.textContent = '账单站未登录';
+      ui.btnCards.classList.add('is-warn');
+      ui.btnCards.title = `点击打开 ${siteUrl} 登录后再回来点同步（按住 Option/Alt 点击修改地址）`;
+    } else if (cardsSyncState === 'error') {
+      ui.btnCards.textContent = '账单站重试';
+      ui.btnCards.classList.add('is-warn');
+      ui.btnCards.title = `读取 ${siteUrl} 失败，点击重试（按住 Option/Alt 点击修改地址）`;
+    } else {
+      const matched = readStatementItems().filter((it) => it.el.dataset.beaDlUploaded === '1').length;
+      ui.btnCards.textContent = matched > 0 ? `已入库 ${matched} ↻` : '账单站 ↻';
+      ui.btnCards.title = `已关联 ${siteUrl}（点击刷新；按住 Option/Alt 点击修改地址）`;
+    }
+  }
+
+  async function syncCardsSite() {
+    const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+    if (!siteUrl) {
+      uploadedIndex = null;
+      cardsSyncState = 'idle';
+      updateCardsButton();
+      return;
+    }
+    cardsSyncState = 'syncing';
+    updateCardsButton();
+    const res = await fetchCardsUploadedIndex(siteUrl);
+    if (res.ok) {
+      uploadedIndex = res.index;
+      cardsSyncState = 'ok';
+      for (const it of readStatementItems()) {
+        delete it.el.dataset.beaDlUploadApplied;
+      }
+      decorateRows();
+      syncUI();
+    } else if (res.authRequired) {
+      uploadedIndex = null;
+      cardsSyncState = 'auth';
+      updateCardsButton();
+    } else {
+      uploadedIndex = null;
+      cardsSyncState = 'error';
+      updateCardsButton();
+    }
+  }
+
+  function promptConfigureCardsSite() {
+    const current = gmGet(GM_CARDS_SITE_URL, '');
+    const input = pageWin.prompt('输入你的账单站地址（如 https://cards.example.com），留空清除关联：', current);
+    if (input === null) return;
+    const normalized = normalizeCardsSiteUrl(input);
+    if (input.trim() && !normalized) {
+      if (ui) {
+        ui.statusText.className = 'bea-dl-status is-error';
+        ui.statusText.textContent = '网址格式无效';
+      }
+      return;
+    }
+    gmSet(GM_CARDS_SITE_URL, normalized);
+    if (!normalized) {
+      uploadedIndex = null;
+      cardsSyncState = 'idle';
+      for (const it of readStatementItems()) {
+        if (it.el.dataset.beaDlUploaded === '1') {
+          it.el.dataset.beaDlUploaded = '0';
+          delete it.el.dataset.beaDlUploadApplied;
+          if (it.checkbox) it.checkbox.checked = true;
+          if (it.statusEl?.classList.contains('is-uploaded')) setRowStatus(it.el, '', '');
+        }
+      }
+      updateCardsButton();
+      syncUI();
+      return;
+    }
+    syncCardsSite();
+  }
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('设置账单站地址', promptConfigureCardsSite);
+  }
 
   function getViewContextKey() {
     const acc = getCurrentAccountInfo().key;
@@ -903,6 +1284,22 @@
     btnRetry.textContent = '仅选失败项';
     btnRetry.style.display = 'none';
 
+    const sep2 = document.createElement('span');
+    sep2.className = 'bea-dl-sep';
+
+    const btnCards = document.createElement('button');
+    btnCards.type = 'button';
+    btnCards.className = 'bea-dl-link';
+
+    const autoJumpLabel = document.createElement('label');
+    autoJumpLabel.className = 'bea-dl-opt';
+    autoJumpLabel.title = '每次登录东亚网银后自动跳至电子结单页（单次会话仅自动跳一次）';
+    const autoJumpCb = document.createElement('input');
+    autoJumpCb.type = 'checkbox';
+    autoJumpCb.checked = isAutoJumpEnabled();
+    autoJumpCb.addEventListener('change', () => setAutoJumpEnabled(autoJumpCb.checked));
+    autoJumpLabel.append(autoJumpCb, document.createTextNode('登录后直达'));
+
     const statusText = document.createElement('span');
     statusText.className = 'bea-dl-status';
 
@@ -915,6 +1312,9 @@
       btnAll,
       btnNone,
       btnRetry,
+      sep2,
+      btnCards,
+      autoJumpLabel,
       statusText
     );
 
@@ -934,9 +1334,24 @@
       btnAll,
       btnNone,
       btnRetry,
+      btnCards,
+      autoJumpCb,
       statusText,
       actionButtons,
     };
+
+    btnCards.addEventListener('click', (e) => {
+      const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+      if (!siteUrl || e.altKey) {
+        promptConfigureCardsSite();
+        return;
+      }
+      if (cardsSyncState === 'auth') {
+        pageWin.open(`${siteUrl}/`, '_blank');
+        return;
+      }
+      syncCardsSite();
+    });
 
     btnAll.addEventListener('click', () => {
       for (const it of readStatementItems()) {
@@ -974,6 +1389,9 @@
 
     for (const it of items) {
       const filename = alloc(account.prefix, it.dateStr, it.docType);
+      const itemKey = `${account.prefix}|${it.dateStr}|${it.docType}`;
+      const isReusedNode = Boolean(it.el.dataset.beaDlItemKey && it.el.dataset.beaDlItemKey !== itemKey);
+      it.el.dataset.beaDlItemKey = itemKey;
       it.el.dataset.beaDlFilename = filename;
 
       if (!it.checkbox) {
@@ -987,14 +1405,47 @@
         it.el.prepend(cb);
       } else {
         it.checkbox.title = filename;
+        if (isReusedNode) it.checkbox.checked = true;
       }
 
       if (!it.statusEl) {
         const tag = document.createElement('span');
         tag.className = 'bea-dl-tag';
         it.el.append(tag);
+      } else if (isReusedNode) {
+        setRowStatus(it.el, '', '');
+      }
+
+      if (isReusedNode) {
+        delete it.el.dataset.beaDlUploadApplied;
+        it.el.dataset.beaDlUploaded = '0';
+        it.el.dataset.beaDlFailed = '0';
+      }
+
+      if (uploadedIndex) {
+        const uploaded = isUploadedInIndex(uploadedIndex, account.prefix, it.dateStr, it.docType);
+        const wasUploaded = it.el.dataset.beaDlUploaded === '1';
+        it.el.dataset.beaDlUploaded = uploaded ? '1' : '0';
+        if (uploaded && it.el.dataset.beaDlUploadApplied !== itemKey) {
+          it.el.dataset.beaDlUploadApplied = itemKey;
+          const cb = it.el.querySelector(':scope > .bea-dl-cb');
+          if (cb) cb.checked = false;
+          const tag = it.el.querySelector(':scope > .bea-dl-tag');
+          if (tag && (!tag.textContent || tag.classList.contains('is-uploaded'))) {
+            setRowStatus(it.el, 'uploaded', '已入库', '账单站中已存在');
+          }
+        } else if (!uploaded && wasUploaded) {
+          delete it.el.dataset.beaDlUploadApplied;
+          const tag = it.el.querySelector(':scope > .bea-dl-tag');
+          if (tag?.classList.contains('is-uploaded')) {
+            setRowStatus(it.el, '', '');
+            const cb = it.el.querySelector(':scope > .bea-dl-cb');
+            if (cb) cb.checked = true;
+          }
+        }
       }
     }
+    updateCardsButton();
   }
 
   function syncUI() {
@@ -1025,6 +1476,7 @@
     ui.btnAll.disabled = running || items.length === 0;
     ui.btnNone.disabled = running || items.length === 0;
     ui.btnRetry.disabled = running;
+    if (ui.btnCards) ui.btnCards.disabled = running;
     ui.btnRetry.style.display = failedCount > 0 ? '' : 'none';
 
     for (const it of items) {
@@ -1033,6 +1485,8 @@
   }
 
   function mountIfNeeded() {
+    syncQuickShortcut();
+
     if (!isOnNotificationPage()) {
       if (ui && ui.bar.isConnected && !activeTask) {
         ui.bar.remove();
@@ -1043,7 +1497,15 @@
     const acctSelect = document.querySelector('.acct-select');
     if (!acctSelect) return;
 
-    if (!ui) buildToolbar();
+    if (!ui) {
+      buildToolbar();
+      updateCardsButton();
+    }
+
+    if (!cardsInitialSyncDone) {
+      cardsInitialSyncDone = true;
+      syncCardsSite();
+    }
 
     if (!ui.bar.isConnected) {
       const acctSection = acctSelect.closest('.ph-24') || acctSelect.parentElement;
@@ -1170,6 +1632,7 @@
       const origYear = getDisplayedYear();
       const alloc = createFilenameAllocator();
       let doneCount = 0;
+      let skipUploaded = 0;
       let failCount = 0;
       let consecutiveErrors = 0;
       let consecutiveEmptyYears = 0;
@@ -1224,6 +1687,12 @@
           for (let i = 0; i < items.length; i++) {
             if (signal.aborted) break;
             const item = items[i];
+            if (uploadedIndex && isUploadedInIndex(uploadedIndex, account.prefix, item.dateStr, item.docType)) {
+              skipUploaded++;
+              if (item.checkbox) item.checkbox.checked = false;
+              setRowStatus(item.el, 'uploaded', '已入库', '账单站中已存在');
+              continue;
+            }
             const filename = alloc(account.prefix, item.dateStr, item.docType);
             setRowStatus(item.el, 'loading', '下载中…');
             ui.statusText.textContent = `${year} 年 · ${i + 1}/${items.length} · ${item.dateStr}`;
@@ -1282,18 +1751,22 @@
       }
 
       const yearsLabel = formatYearsSummary(yearsWithData);
+      const skipTag = skipUploaded > 0 ? `，已入库跳过 ${skipUploaded}` : '';
       if (stoppedEarlyReason) {
         ui.statusText.className = 'bea-dl-status is-error';
-        ui.statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount} 份）`;
+        ui.statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount} 份${skipTag}）`;
       } else if (signal.aborted) {
         ui.statusText.className = 'bea-dl-status';
-        ui.statusText.textContent = `已停止（已保存 ${doneCount} 份）`;
+        ui.statusText.textContent = `已停止（已保存 ${doneCount} 份${skipTag}）`;
       } else if (failCount > 0) {
         ui.statusText.className = 'bea-dl-status is-error';
-        ui.statusText.textContent = `${yearsLabel}：完成 ${doneCount} 份，失败 ${failCount}`;
+        ui.statusText.textContent = `${yearsLabel}：完成 ${doneCount} 份，失败 ${failCount}${skipTag}`;
+      } else if (doneCount === 0 && skipUploaded > 0) {
+        ui.statusText.className = 'bea-dl-status is-done';
+        ui.statusText.textContent = `无需下载（${yearsLabel} 共 ${skipUploaded} 份均已入库）`;
       } else {
         ui.statusText.className = 'bea-dl-status is-done';
-        ui.statusText.textContent = `全部完成 ${doneCount} 份（${yearsLabel}）`;
+        ui.statusText.textContent = `全部完成 ${doneCount} 份（${yearsLabel}${skipTag}）`;
       }
     });
   }
@@ -1350,6 +1823,7 @@
       const alloc = createFilenameAllocator();
       let doneCount = 0;
       let skipCount = 0;
+      let skipUploaded = 0;
       let failCount = 0;
       let totalAccounts = 0;
       let consecutiveErrors = 0;
@@ -1404,6 +1878,11 @@
             }
 
             const latest = list[0];
+            if (uploadedIndex && isUploadedInIndex(uploadedIndex, acc.prefix, latest.dateStr, latest.docType)) {
+              skipUploaded++;
+              setRowStatus(latest.el, 'uploaded', '已入库', '账单站中已存在');
+              continue;
+            }
             const filename = alloc(acc.prefix, latest.dateStr, latest.docType);
             setRowStatus(latest.el, 'loading', '下载中…');
             const blob = await capturePdfByClick(latest.el, signal);
@@ -1444,7 +1923,11 @@
         }
       }
 
-      const skipSuffix = skipCount > 0 ? `，无结单跳过 ${skipCount}` : '';
+      const extra = [
+        skipUploaded > 0 ? `已入库跳过 ${skipUploaded}` : '',
+        skipCount > 0 ? `无结单跳过 ${skipCount}` : '',
+      ].filter(Boolean).join('，');
+      const skipSuffix = extra ? `（${extra}）` : '';
       if (stoppedEarlyReason) {
         ui.statusText.className = 'bea-dl-status is-error';
         ui.statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount}）`;
@@ -1454,6 +1937,9 @@
       } else if (failCount > 0) {
         ui.statusText.className = 'bea-dl-status is-error';
         ui.statusText.textContent = `完成 ${doneCount}/${totalAccounts}，失败 ${failCount}${skipSuffix}`;
+      } else if (doneCount === 0 && skipUploaded > 0) {
+        ui.statusText.className = 'bea-dl-status is-done';
+        ui.statusText.textContent = `无需下载（${skipUploaded} 个账户最新均已入库）`;
       } else {
         ui.statusText.className = 'bea-dl-status is-done';
         ui.statusText.textContent = `全部账户最新完成 ${doneCount}/${totalAccounts}${skipSuffix}`;
@@ -1489,6 +1975,6 @@
     scheduleMount();
   }
 
-  window.addEventListener('hashchange', scheduleMount);
+  pageWin.addEventListener('hashchange', scheduleMount);
   startObserver();
 })();

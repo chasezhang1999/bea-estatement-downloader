@@ -12,6 +12,11 @@ const {
   isConfirmButtonLabel,
   listMatchesYear,
   formatYearsSummary,
+  extractLast4Digits,
+  normalizeCardsSiteUrl,
+  buildUploadedIndex,
+  isStatementDocType,
+  isUploadedInIndex,
 } = require('./bea-estatement-downloader.user.js');
 
 test('parseDateLabel handles BEA Chinese and English date strings', () => {
@@ -94,4 +99,31 @@ test('formatYearsSummary shows only years that actually had statements', () => {
   assert.equal(formatYearsSummary(['2026']), '2026');
   assert.equal(formatYearsSummary(['2026', '2025']), '2026、2025');
   assert.equal(formatYearsSummary(['2026', '2025', '2024', '2023']), '2026–2023，共 4 年');
+});
+
+test('extractLast4Digits and normalizeCardsSiteUrl handle card numbers and site origins', () => {
+  assert.equal(extractLast4Digits('BEA World Mastercard 5200-00XX-XXXX-1234'), '1234');
+  assert.equal(extractLast4Digits('015-000-00-00000-0'), '0000');
+  assert.equal(extractLast4Digits('No digits'), '');
+  assert.equal(normalizeCardsSiteUrl('cards.example.com/path/'), 'https://cards.example.com');
+  assert.equal(normalizeCardsSiteUrl('http://localhost:8080/api'), 'http://localhost:8080');
+  assert.equal(normalizeCardsSiteUrl('javascript:alert(1)'), '');
+  assert.equal(normalizeCardsSiteUrl(''), '');
+});
+
+test('buildUploadedIndex and isUploadedInIndex match statements while ignoring advices and tombstones', () => {
+  const index = buildUploadedIndex({
+    s1: { digits: '1234', statementDate: '2026-11-05' },
+    s2: { digits: '1234', statementDate: '2026-10-05', x: 1 },
+    s3: { digits: '5678', statementDate: '2026-09-12' },
+  });
+  assert.equal(index.count, 2);
+  assert.equal(isStatementDocType('結單'), true);
+  assert.equal(isStatementDocType('電子結單'), true);
+  assert.equal(isStatementDocType('轉賬通知書'), false);
+  assert.equal(isUploadedInIndex(index, 'BEA Card 5200-XXXX-XXXX-1234', '2026-11-05', '結單'), true);
+  assert.equal(isUploadedInIndex(index, 'BEA Card 5200-XXXX-XXXX-1234', '2026-11-20', '結單'), true);
+  assert.equal(isUploadedInIndex(index, 'BEA Card 5200-XXXX-XXXX-1234', '2026-11-05', '轉賬通知書'), false);
+  assert.equal(isUploadedInIndex(index, 'BEA Card 5200-XXXX-XXXX-1234', '2026-10-05', '結單'), false);
+  assert.equal(isUploadedInIndex(index, '顯卓理財戶口 015-000-00-00000-0', '2026-11-05', '結單'), false);
 });
