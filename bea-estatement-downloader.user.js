@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         东亚银行电子结单批量下载
 // @namespace    chase.bea-estatement-downloader
-// @version      0.1.1
+// @version      0.1.2
 // @description  在东亚银行（BEA Online）「查阅电子结单/电子通知书」页面批量串行下载 PDF，拦截预览弹窗直接落盘，支持跨年份下载、一键下载最新与全部账户各自最新结单。
 // @license      MIT
 // @match        https://online.hkbea.com/onlinebanking/*
@@ -131,14 +131,21 @@
 
   function isPdfBuffer(buffer) {
     if (!buffer || buffer.byteLength < 5) return false;
-    const head = new Uint8Array(buffer, 0, 5);
-    return (
-      head[0] === 0x25 && // %
-      head[1] === 0x50 && // P
-      head[2] === 0x44 && // D
-      head[3] === 0x46 && // F
-      head[4] === 0x2d    // -
-    );
+    const limit = Math.min(buffer.byteLength, 2048);
+    const bytes = new Uint8Array(buffer, 0, limit);
+    // PDF spec allows %PDF- to appear within the leading header window (BEA prepends an ASCII banner).
+    for (let i = 0; i <= bytes.length - 5; i++) {
+      if (
+        bytes[i] === 0x25 &&     // %
+        bytes[i + 1] === 0x50 && // P
+        bytes[i + 2] === 0x44 && // D
+        bytes[i + 3] === 0x46 && // F
+        bytes[i + 4] === 0x2d    // -
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // Export pure helpers for Node.js unit tests without affecting browser runtime.
@@ -376,8 +383,9 @@
       const acceptBlob = async (blob, url) => {
         if (settled) return;
         try {
-          const head = await blob.slice(0, 8).arrayBuffer();
-          if (!isPdfBuffer(head)) return;
+          const head = await blob.slice(0, 2048).arrayBuffer();
+          const looksPdf = isPdfBuffer(head) || (blob.type === 'application/pdf' && blob.size >= 1024);
+          if (!looksPdf) return;
           if (url) {
             setTimeout(() => runtime.origRevokeObjectURL(url), REVOKE_DELAY_MS);
           }

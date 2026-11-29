@@ -57,10 +57,12 @@ test('createFilenameAllocator builds clean names and deduplicates same-day advic
   );
 });
 
-test('isPdfBuffer verifies %PDF- magic header and rejects non-PDF data', () => {
+test('isPdfBuffer verifies %PDF- magic header (including with leading banner) and rejects non-PDF data', () => {
   const pdfBuf = Uint8Array.from(Buffer.from('%PDF-1.7\n...')).buffer;
+  const bannerPdfBuf = Uint8Array.from(Buffer.from('164000000000000     0000-0000-00     \n%PDF-1.4\n...')).buffer;
   const jsonBuf = Uint8Array.from(Buffer.from('{"error":"timeout"}')).buffer;
   assert.equal(isPdfBuffer(pdfBuf), true);
+  assert.equal(isPdfBuffer(bannerPdfBuf), true);
   assert.equal(isPdfBuffer(jsonBuf), false);
   assert.equal(isPdfBuffer(new ArrayBuffer(3)), false);
 });
