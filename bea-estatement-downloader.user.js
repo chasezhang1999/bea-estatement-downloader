@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         东亚银行电子结单批量下载
 // @namespace    chase.bea-estatement-downloader
-// @version      0.1.3
-// @description  在东亚银行（BEA Online）「查阅电子结单/电子通知书」页面批量串行下载 PDF，拦截预览弹窗直接落盘，支持跨年份下载、一键下载最新与全部账户各自最新结单。
+// @version      0.2.0
+// @description  在东亚银行（BEA Online）「查阅电子结单/电子通知书」页面批量串行下载 PDF，支持跨年份下载、一键下载最新与全部账户各自最新结单；并解除登录页右键/粘贴限制及修正 Bitwarden 自动填充属性。
 // @license      MIT
 // @match        https://online.hkbea.com/onlinebanking/*
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        none
 // @homepageURL  https://github.com/chasezhang1999/bea-estatement-downloader
 // @supportURL   https://github.com/chasezhang1999/bea-estatement-downloader/issues
@@ -159,6 +159,12 @@
     return items.some((it) => String(it.dateStr || '').startsWith(year));
   }
 
+  function formatYearsSummary(yearsWithData) {
+    if (!yearsWithData || yearsWithData.length === 0) return '无记录';
+    if (yearsWithData.length <= 3) return yearsWithData.join('、');
+    return `${yearsWithData[0]}–${yearsWithData[yearsWithData.length - 1]}，共 ${yearsWithData.length} 年`;
+  }
+
   // Export pure helpers for Node.js unit tests without affecting browser runtime.
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
@@ -172,6 +178,7 @@
       isPdfBuffer,
       isConfirmButtonLabel,
       listMatchesYear,
+      formatYearsSummary,
     };
     return;
   }
@@ -551,6 +558,52 @@
       .bea-dl-tag.is-err { color: #b42318; }
     `;
     document.head.appendChild(style);
+  }
+
+  function isOnLoginPage() {
+    return (
+      location.hash.includes('/login') ||
+      Boolean(document.getElementById('account-input') || document.getElementById('account-pin-input'))
+    );
+  }
+
+  function enhanceLoginInputs() {
+    if (!isOnLoginPage()) return;
+    if (document.oncontextmenu) document.oncontextmenu = null;
+    if (document.body?.oncontextmenu) document.body.oncontextmenu = null;
+
+    const userInput = document.getElementById('account-input');
+    if (userInput) {
+      if (userInput.getAttribute('autocomplete') !== 'username') {
+        userInput.setAttribute('autocomplete', 'username');
+      }
+      if (!userInput.getAttribute('aria-label')) {
+        userInput.setAttribute('aria-label', 'username');
+      }
+    }
+
+    const pinInput = document.getElementById('account-pin-input');
+    if (pinInput) {
+      if (pinInput.getAttribute('autocomplete') !== 'current-password') {
+        pinInput.setAttribute('autocomplete', 'current-password');
+      }
+      if (!pinInput.getAttribute('aria-label')) {
+        pinInput.setAttribute('aria-label', 'password');
+      }
+    }
+  }
+
+  function installLoginAutofillHelpers() {
+    if (window.__beaDlLoginHelpersInstalled) return;
+    window.__beaDlLoginHelpersInstalled = true;
+
+    const allowEventOnLogin = (e) => {
+      if (isOnLoginPage()) {
+        e.stopImmediatePropagation();
+      }
+    };
+    window.addEventListener('contextmenu', allowEventOnLogin, true);
+    window.addEventListener('paste', allowEventOnLogin, true);
   }
 
   function isOnNotificationPage() {
@@ -1118,10 +1171,10 @@
       const alloc = createFilenameAllocator();
       let doneCount = 0;
       let failCount = 0;
-      let yearsChecked = 0;
       let consecutiveErrors = 0;
       let consecutiveEmptyYears = 0;
       let hasFoundAnyData = false;
+      const yearsWithData = [];
       let stoppedEarlyReason = '';
       let openedFilterByUs = false;
 
@@ -1149,7 +1202,6 @@
             decorateRows();
           }
 
-          yearsChecked++;
           const items = readStatementItems();
           if (items.length === 0) {
             consecutiveEmptyYears++;
@@ -1167,6 +1219,7 @@
 
           hasFoundAnyData = true;
           consecutiveEmptyYears = 0;
+          yearsWithData.push(year);
 
           for (let i = 0; i < items.length; i++) {
             if (signal.aborted) break;
@@ -1228,6 +1281,7 @@
         }
       }
 
+      const yearsLabel = formatYearsSummary(yearsWithData);
       if (stoppedEarlyReason) {
         ui.statusText.className = 'bea-dl-status is-error';
         ui.statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount} 份）`;
@@ -1236,10 +1290,10 @@
         ui.statusText.textContent = `已停止（已保存 ${doneCount} 份）`;
       } else if (failCount > 0) {
         ui.statusText.className = 'bea-dl-status is-error';
-        ui.statusText.textContent = `已查 ${yearsChecked} 个年份：完成 ${doneCount} 份，失败 ${failCount}`;
+        ui.statusText.textContent = `${yearsLabel}：完成 ${doneCount} 份，失败 ${failCount}`;
       } else {
         ui.statusText.className = 'bea-dl-status is-done';
-        ui.statusText.textContent = `全部完成 ${doneCount} 份（${yearsChecked} 个年份）`;
+        ui.statusText.textContent = `全部完成 ${doneCount} 份（${yearsLabel}）`;
       }
     });
   }
@@ -1411,18 +1465,30 @@
   // SPA lifecycle bootstrap
   // ---------------------------------------------------------------------------
   installRuntimeHooks();
+  installLoginAutofillHelpers();
 
   let mountTimer = null;
   function scheduleMount() {
+    enhanceLoginInputs();
     clearTimeout(mountTimer);
     mountTimer = setTimeout(mountIfNeeded, 150);
   }
 
-  const observer = new MutationObserver(scheduleMount);
-  observer.observe(document.body || document.documentElement, {
-    childList: true,
-    subtree: true,
-  });
+  function startObserver() {
+    const root = document.documentElement || document.body;
+    if (!root) {
+      document.addEventListener('DOMContentLoaded', startObserver, { once: true });
+      return;
+    }
+    const observer = new MutationObserver(() => {
+      enhanceLoginInputs();
+      clearTimeout(mountTimer);
+      mountTimer = setTimeout(mountIfNeeded, 150);
+    });
+    observer.observe(root, { childList: true, subtree: true });
+    scheduleMount();
+  }
+
   window.addEventListener('hashchange', scheduleMount);
-  scheduleMount();
+  startObserver();
 })();

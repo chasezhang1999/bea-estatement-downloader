@@ -11,6 +11,7 @@ const {
   isPdfBuffer,
   isConfirmButtonLabel,
   listMatchesYear,
+  formatYearsSummary,
 } = require('./bea-estatement-downloader.user.js');
 
 test('parseDateLabel handles BEA Chinese and English date strings', () => {
@@ -86,4 +87,11 @@ test('listMatchesYear guards against stale list from another year', () => {
   assert.equal(listMatchesYear([{ dateStr: '2025-12-05' }], '2025'), true);
   assert.equal(listMatchesYear([{ dateStr: '2026-11-05' }], '2025'), false);
   assert.equal(listMatchesYear([], '2024'), true);
+});
+
+test('formatYearsSummary shows only years that actually had statements', () => {
+  assert.equal(formatYearsSummary([]), '无记录');
+  assert.equal(formatYearsSummary(['2026']), '2026');
+  assert.equal(formatYearsSummary(['2026', '2025']), '2026、2025');
+  assert.equal(formatYearsSummary(['2026', '2025', '2024', '2023']), '2026–2023，共 4 年');
 });
