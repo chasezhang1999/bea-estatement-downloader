@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         东亚银行电子结单批量下载
 // @namespace    chase.bea-estatement-downloader
-// @version      0.3.0
-// @description  在东亚银行（BEA Online）「查阅电子结单/电子通知书」页面批量串行下载 PDF，支持跨年份下载、下载最新与全部账户最新、登录后直达结单页、关联个人账单站自动标重只勾选未上传，以及登录页 Bitwarden 自动填充兼容。
+// @version      0.4.0
+// @description  在东亚银行（BEA Online）「查阅电子结单/电子通知书」页面批量串行下载 PDF，支持跨年份下载、下载最新、全部账户最新、全部卡未上传一键补齐、登录后直达结单页、关联个人账单站自动标重，以及登录页 Bitwarden 自动填充兼容。
 // @license      MIT
 // @match        https://online.hkbea.com/onlinebanking/*
 // @run-at       document-start
@@ -196,6 +196,7 @@
   function buildUploadedIndex(statementsObj) {
     const exactKeys = new Set();
     const ymKeys = new Set();
+    const digitsSet = new Set();
     let count = 0;
     for (const st of Object.values(statementsObj || {})) {
       if (!st || st.x) continue;
@@ -203,16 +204,28 @@
       const dm = String(st.statementDate || '').match(/(20\d{2}-\d{2})(?:-(\d{2}))?/);
       if (!digits || !dm) continue;
       const ym = dm[1];
+      digitsSet.add(digits);
       ymKeys.add(`${digits}|${ym}`);
       if (dm[2]) exactKeys.add(`${digits}|${ym}-${dm[2]}`);
       count++;
     }
-    return { exactKeys, ymKeys, count };
+    return { exactKeys, ymKeys, digitsSet, count };
   }
 
   function isStatementDocType(docType) {
     const t = cleanText(docType);
-    return !t || /结单|結單|statement/i.test(t);
+    return !t || !/通知[書书]|advice|notice/i.test(t);
+  }
+
+  function isCreditCardAccount(acc, index = null) {
+    if (!acc) return false;
+    const label = `${acc.name || ''} ${acc.number || ''} ${acc.prefix || ''}`;
+    const digits = extractLast4Digits(acc.number || acc.prefix || '');
+    if (digits && index?.digitsSet?.has(digits)) return true;
+    if (/信用卡|萬事達|万事达|Mastercard|Visa|銀聯|银联|UnionPay|Credit\s*Card|JCB|World|鑽石|钻石|白金|GOAL|i-Titanium/i.test(label)) {
+      return true;
+    }
+    return /\b\d{4}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4}\b/.test(label);
   }
 
   function isUploadedInIndex(index, accountLabel, dateStr, docType = '') {
@@ -244,6 +257,7 @@
       normalizeCardsSiteUrl,
       buildUploadedIndex,
       isStatementDocType,
+      isCreditCardAccount,
       isUploadedInIndex,
     };
     return;
@@ -1131,7 +1145,7 @@
   // ---------------------------------------------------------------------------
   // Toolbar & UI controller (persists across Vue list re-renders)
   // ---------------------------------------------------------------------------
-  let activeTask = null; // 'selected' | 'allYears' | 'latest' | 'allAccounts' | null
+  let activeTask = null; // 'selected' | 'allYears' | 'latest' | 'allAccounts' | 'allCardsMissing' | null
   let abortController = null;
   let ui = null;
   let lastContextKey = '';
@@ -1154,7 +1168,7 @@
     } else if (cardsSyncState === 'auth') {
       ui.btnCards.textContent = '账单站未登录';
       ui.btnCards.classList.add('is-warn');
-      ui.btnCards.title = `点击打开 ${siteUrl} 登录后再回来点同步（按住 Option/Alt 点击修改地址）`;
+      ui.btnCards.title = `点击重试同步；如仍未登录将打开 ${siteUrl}（按住 Option/Alt 点击修改地址）`;
     } else if (cardsSyncState === 'error') {
       ui.btnCards.textContent = '账单站重试';
       ui.btnCards.classList.add('is-warn');
@@ -1166,13 +1180,13 @@
     }
   }
 
-  async function syncCardsSite() {
+  async function syncCardsSite({ manual = false, openOnAuth = false } = {}) {
     const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
     if (!siteUrl) {
       uploadedIndex = null;
       cardsSyncState = 'idle';
       updateCardsButton();
-      return;
+      return { ok: false, reason: 'unconfigured' };
     }
     cardsSyncState = 'syncing';
     updateCardsButton();
@@ -1185,15 +1199,44 @@
       }
       decorateRows();
       syncUI();
-    } else if (res.authRequired) {
+      if (manual && ui && !activeTask) {
+        const account = getCurrentAccountInfo();
+        const digits = extractLast4Digits(account.prefix);
+        const matched = readStatementItems().filter((it) => it.el.dataset.beaDlUploaded === '1').length;
+        ui.statusText.className = 'bea-dl-status is-done';
+        if (matched > 0) {
+          ui.statusText.textContent = `已同步（站内 ${res.index.count} 份）：本页命中 ${matched} 份已入库`;
+        } else if (digits && res.index.digitsSet.has(digits)) {
+          ui.statusText.textContent = `已同步（站内 ${res.index.count} 份）：本页暂无已入库结单`;
+        } else {
+          ui.statusText.textContent = `已同步（站内 ${res.index.count} 份）：当前账户不在账单站中`;
+        }
+      }
+      return res;
+    }
+    if (res.authRequired) {
       uploadedIndex = null;
       cardsSyncState = 'auth';
       updateCardsButton();
-    } else {
-      uploadedIndex = null;
-      cardsSyncState = 'error';
-      updateCardsButton();
+      if (openOnAuth) {
+        pageWin.open(`${siteUrl}/`, '_blank');
+      }
+      if (manual && ui && !activeTask) {
+        ui.statusText.className = 'bea-dl-status is-error';
+        ui.statusText.textContent = openOnAuth
+          ? '账单站未登录，已打开登录页，登录后回来再点一次'
+          : '账单站未登录，点按钮打开登录页';
+      }
+      return res;
     }
+    uploadedIndex = null;
+    cardsSyncState = 'error';
+    updateCardsButton();
+    if (manual && ui && !activeTask) {
+      ui.statusText.className = 'bea-dl-status is-error';
+      ui.statusText.textContent = `账单站同步失败：${res.reason || '未知错误'}`;
+    }
+    return res;
   }
 
   function promptConfigureCardsSite() {
@@ -1224,7 +1267,7 @@
       syncUI();
       return;
     }
-    syncCardsSite();
+    syncCardsSite({ manual: true });
   }
 
   if (typeof GM_registerMenuCommand === 'function') {
@@ -1264,6 +1307,12 @@
     btnAllAccounts.className = 'bea-dl-link';
     btnAllAccounts.textContent = '全部账户最新';
     btnAllAccounts.title = '遍历「賬戶類別/號碼」下拉框里的全部账户/信用卡，各下载最新 1 份结单';
+
+    const btnAllCardsMissing = document.createElement('button');
+    btnAllCardsMissing.type = 'button';
+    btnAllCardsMissing.className = 'bea-dl-link';
+    btnAllCardsMissing.textContent = '全部卡未上传';
+    btnAllCardsMissing.title = '自动遍历下拉框中所有信用卡的全部年份，跳过账单站已入库项，一次性下载所有未上传结单';
 
     const sep = document.createElement('span');
     sep.className = 'bea-dl-sep';
@@ -1308,6 +1357,7 @@
       btnAllYears,
       btnLatest,
       btnAllAccounts,
+      btnAllCardsMissing,
       sep,
       btnAll,
       btnNone,
@@ -1323,6 +1373,7 @@
       { key: 'allYears', el: btnAllYears },
       { key: 'latest', el: btnLatest },
       { key: 'allAccounts', el: btnAllAccounts },
+      { key: 'allCardsMissing', el: btnAllCardsMissing },
     ];
 
     ui = {
@@ -1331,6 +1382,7 @@
       btnAllYears,
       btnLatest,
       btnAllAccounts,
+      btnAllCardsMissing,
       btnAll,
       btnNone,
       btnRetry,
@@ -1347,10 +1399,10 @@
         return;
       }
       if (cardsSyncState === 'auth') {
-        pageWin.open(`${siteUrl}/`, '_blank');
+        syncCardsSite({ manual: true, openOnAuth: true });
         return;
       }
-      syncCardsSite();
+      syncCardsSite({ manual: true });
     });
 
     btnAll.addEventListener('click', () => {
@@ -1378,6 +1430,7 @@
     btnAllYears.addEventListener('click', handleDownloadAllYears);
     btnLatest.addEventListener('click', handleDownloadLatest);
     btnAllAccounts.addEventListener('click', handleDownloadAllAccountsLatest);
+    btnAllCardsMissing.addEventListener('click', handleDownloadAllCardsMissing);
 
     return ui;
   }
@@ -1460,6 +1513,7 @@
     ui.btnAllYears.textContent = activeTask === 'allYears' ? '停止' : '下载全部年份';
     ui.btnLatest.textContent = activeTask === 'latest' ? '停止' : latestLabel;
     ui.btnAllAccounts.textContent = activeTask === 'allAccounts' ? '停止' : '全部账户最新';
+    ui.btnAllCardsMissing.textContent = activeTask === 'allCardsMissing' ? '停止' : '全部卡未上传';
 
     for (const { key, el } of ui.actionButtons) {
       const isCurrent = activeTask === key;
@@ -1943,6 +1997,213 @@
       } else {
         ui.statusText.className = 'bea-dl-status is-done';
         ui.statusText.textContent = `全部账户最新完成 ${doneCount}/${totalAccounts}${skipSuffix}`;
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Task 5: Download ALL un-uploaded statements across ALL credit cards & years
+  // ---------------------------------------------------------------------------
+  function handleDownloadAllCardsMissing() {
+    runTask('allCardsMissing', async (signal) => {
+      const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+      if (!siteUrl) {
+        ui.statusText.className = 'bea-dl-status is-error';
+        ui.statusText.textContent = '请先点「关联账单站」配置地址，再下载全部卡未上传';
+        return;
+      }
+
+      const activeTab = getActiveTabLabel();
+      if (/通知[書书]|advice/i.test(activeTab)) {
+        ui.statusText.className = 'bea-dl-status is-error';
+        ui.statusText.textContent = '当前在「電子通知書」标签，请先切到「電子結單」';
+        return;
+      }
+
+      ui.statusText.textContent = '同步账单站状态…';
+      const syncRes = await syncCardsSite();
+      if (!syncRes?.ok || !uploadedIndex) {
+        ui.statusText.className = 'bea-dl-status is-error';
+        ui.statusText.textContent = syncRes?.authRequired
+          ? '账单站未登录，请先点「账单站未登录」完成登录'
+          : `无法读取账单站（${syncRes?.reason || '连接失败'}）`;
+        return;
+      }
+
+      const origAccount = getCurrentAccountInfo();
+      const origYear = getDisplayedYear();
+      const alloc = createFilenameAllocator();
+      let doneCount = 0;
+      let skipUploaded = 0;
+      let failCount = 0;
+      let cardCount = 0;
+      let consecutiveErrors = 0;
+      let stoppedEarlyReason = '';
+      let openedFilterByUs = false;
+
+      try {
+        ui.statusText.textContent = '读取全部信用卡列表…';
+        const rawItems = await ensureAccountDropdownOpen(signal);
+        const accounts = [];
+        const seen = new Set();
+        for (const el of rawItems) {
+          const info = extractAccountItemInfo(el);
+          if (!info.key || seen.has(info.key)) continue;
+          seen.add(info.key);
+          accounts.push(info);
+        }
+        await closeAccountDropdown(signal);
+
+        const cardAccounts = accounts.filter((a) => isCreditCardAccount(a, uploadedIndex));
+        if (cardAccounts.length === 0) {
+          throw new Error('未在账户列表中识别到信用卡');
+        }
+        cardCount = cardAccounts.length;
+
+        const ordered = [...cardAccounts];
+        const curIdx = ordered.findIndex((a) => isSameAccount(a, origAccount));
+        if (curIdx > 0) {
+          const [cur] = ordered.splice(curIdx, 1);
+          ordered.unshift(cur);
+        }
+
+        for (let ci = 0; ci < ordered.length; ci++) {
+          if (signal.aborted || stoppedEarlyReason) break;
+          const acc = ordered[ci];
+          const digits = extractLast4Digits(acc.number || acc.prefix);
+          const shortCard = digits
+            ? `${acc.name.slice(0, 12)} *${digits}`
+            : (acc.name.length > 16 ? `${acc.name.slice(0, 16)}…` : acc.name);
+
+          if (!isSameAccount(getCurrentAccountInfo(), acc)) {
+            ui.statusText.textContent = `切换卡片 ${ci + 1}/${ordered.length} · ${shortCard}`;
+            const switched = await switchAccountTo(acc, signal);
+            if (!switched) continue;
+            decorateRows();
+          }
+
+          const { openedByUs } = await ensureFilterPanelOpen(signal);
+          if (openedByUs) openedFilterByUs = true;
+
+          const yearItems = await ensureYearDropdownOpen(signal);
+          const years = [...new Set(yearItems.map((el) => extractYearText(el.textContent)).filter(Boolean))]
+            .sort((a, b) => Number(b) - Number(a));
+          const yearsToScan = years.length > 0 ? years : [getDisplayedYear() || ''];
+
+          let hasFoundCardData = false;
+          let consecutiveEmptyYears = 0;
+
+          for (const year of yearsToScan) {
+            if (signal.aborted || stoppedEarlyReason) break;
+            if (year && getDisplayedYear() !== year) {
+              ui.statusText.textContent = `${shortCard} · 切换到 ${year} 年…`;
+              const ok = await selectYearAndWait(year, signal);
+              if (!ok) break;
+              decorateRows();
+            }
+
+            const items = readStatementItems();
+            if (items.length === 0) {
+              consecutiveEmptyYears++;
+              if ((hasFoundCardData && consecutiveEmptyYears >= 2) || (!hasFoundCardData && consecutiveEmptyYears >= 3)) {
+                break;
+              }
+              continue;
+            }
+
+            if (year && !listMatchesYear(items, year)) {
+              break;
+            }
+
+            hasFoundCardData = true;
+            consecutiveEmptyYears = 0;
+
+            for (let i = 0; i < items.length; i++) {
+              if (signal.aborted || stoppedEarlyReason) break;
+              const item = items[i];
+              if (!isStatementDocType(item.docType)) continue;
+              if (isUploadedInIndex(uploadedIndex, acc.prefix, item.dateStr, item.docType)) {
+                skipUploaded++;
+                if (item.checkbox) item.checkbox.checked = false;
+                setRowStatus(item.el, 'uploaded', '已入库', '账单站中已存在');
+                continue;
+              }
+
+              const filename = alloc(acc.prefix, item.dateStr, item.docType);
+              setRowStatus(item.el, 'loading', '下载中…');
+              ui.statusText.textContent = `卡 ${ci + 1}/${ordered.length} (${shortCard}) · ${year || ''} · ${item.dateStr}`;
+
+              try {
+                const blob = await capturePdfByClick(item.el, signal);
+                triggerBlobDownload(blob, filename);
+                doneCount++;
+                consecutiveErrors = 0;
+                if (item.checkbox) item.checkbox.checked = false;
+                setRowStatus(item.el, 'ok', '已保存', filename);
+              } catch (err) {
+                if (err.name === 'AbortError') {
+                  setRowStatus(item.el, '', '');
+                  break;
+                }
+                failCount++;
+                consecutiveErrors++;
+                const reason = err?.message || '下载失败';
+                setRowStatus(item.el, 'err', `失败：${reason}`, reason);
+                if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                  stoppedEarlyReason = `连续失败 ${consecutiveErrors} 次（${reason}），已暂停`;
+                  break;
+                }
+              }
+
+              if (!signal.aborted) {
+                try {
+                  await sleep(DOWNLOAD_DELAY_MS, signal);
+                } catch (err) {
+                  if (err.name === 'AbortError') break;
+                }
+              }
+            }
+          }
+        }
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          stoppedEarlyReason = err?.message || '全卡扫描失败';
+        }
+      } finally {
+        if (origAccount.key && !isSameAccount(getCurrentAccountInfo(), origAccount)) {
+          try {
+            await switchAccountTo(origAccount);
+          } catch (_) {}
+        }
+        if (origYear && getDisplayedYear() !== origYear) {
+          try {
+            await selectYearAndWait(origYear);
+          } catch (_) {}
+        }
+        if (openedFilterByUs) {
+          try {
+            const toggle = findFilterToggle();
+            if (toggle && findYearDropdownBox()) toggle.click();
+          } catch (_) {}
+        }
+      }
+
+      const skipTag = skipUploaded > 0 ? `，已入库跳过 ${skipUploaded}` : '';
+      if (stoppedEarlyReason) {
+        ui.statusText.className = 'bea-dl-status is-error';
+        ui.statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount} 份${skipTag}）`;
+      } else if (signal.aborted) {
+        ui.statusText.className = 'bea-dl-status';
+        ui.statusText.textContent = `已停止（已保存 ${doneCount} 份${skipTag}）`;
+      } else if (failCount > 0) {
+        ui.statusText.className = 'bea-dl-status is-error';
+        ui.statusText.textContent = `${cardCount} 张卡：下载 ${doneCount} 份，失败 ${failCount}${skipTag}`;
+      } else if (doneCount === 0 && skipUploaded > 0) {
+        ui.statusText.className = 'bea-dl-status is-done';
+        ui.statusText.textContent = `无需下载（${cardCount} 张卡共 ${skipUploaded} 份均已入库）`;
+      } else {
+        ui.statusText.className = 'bea-dl-status is-done';
+        ui.statusText.textContent = `全卡完成：${cardCount} 张卡共下 ${doneCount} 份${skipTag}`;
       }
     });
   }

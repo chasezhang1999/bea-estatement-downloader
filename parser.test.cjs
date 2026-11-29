@@ -16,6 +16,7 @@ const {
   normalizeCardsSiteUrl,
   buildUploadedIndex,
   isStatementDocType,
+  isCreditCardAccount,
   isUploadedInIndex,
 } = require('./bea-estatement-downloader.user.js');
 
@@ -118,12 +119,23 @@ test('buildUploadedIndex and isUploadedInIndex match statements while ignoring a
     s3: { digits: '5678', statementDate: '2026-09-12' },
   });
   assert.equal(index.count, 2);
+  assert.equal(index.digitsSet.has('1234'), true);
+  assert.equal(index.digitsSet.has('5678'), true);
   assert.equal(isStatementDocType('結單'), true);
   assert.equal(isStatementDocType('電子結單'), true);
+  assert.equal(isStatementDocType('信用卡賬單'), true);
   assert.equal(isStatementDocType('轉賬通知書'), false);
   assert.equal(isUploadedInIndex(index, 'BEA Card 5200-XXXX-XXXX-1234', '2026-11-05', '結單'), true);
   assert.equal(isUploadedInIndex(index, 'BEA Card 5200-XXXX-XXXX-1234', '2026-11-20', '結單'), true);
   assert.equal(isUploadedInIndex(index, 'BEA Card 5200-XXXX-XXXX-1234', '2026-11-05', '轉賬通知書'), false);
   assert.equal(isUploadedInIndex(index, 'BEA Card 5200-XXXX-XXXX-1234', '2026-10-05', '結單'), false);
   assert.equal(isUploadedInIndex(index, '顯卓理財戶口 015-000-00-00000-0', '2026-11-05', '結單'), false);
+});
+
+test('isCreditCardAccount selects credit cards and skips deposit accounts', () => {
+  const index = buildUploadedIndex({ s1: { digits: '1234', statementDate: '2026-11-05' } });
+  assert.equal(isCreditCardAccount({ name: '顯卓理財戶口', number: '015-000-00-00000-0' }, index), false);
+  assert.equal(isCreditCardAccount({ name: '銀聯雙幣鑽石信用卡', number: '6200-0000-0000-1234' }, index), true);
+  assert.equal(isCreditCardAccount({ name: 'World萬事達卡', number: '5400-0000-0000-5678' }, index), true);
+  assert.equal(isCreditCardAccount({ name: '某信用卡', number: '4000-0000-0000-9999' }, null), true);
 });
