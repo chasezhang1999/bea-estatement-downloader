@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         东亚银行电子结单批量下载
 // @namespace    chase.bea-estatement-downloader
-// @version      0.1.0
+// @version      0.1.1
 // @description  在东亚银行（BEA Online）「查阅电子结单/电子通知书」页面批量串行下载 PDF，拦截预览弹窗直接落盘，支持跨年份下载、一键下载最新与全部账户各自最新结单。
 // @license      MIT
 // @match        https://online.hkbea.com/onlinebanking/*
@@ -235,19 +235,37 @@
       if (typeof arguments[0] === 'string' && arguments[0]) {
         handleUrl(arguments[0]);
       }
+
+      const fakeDoc = document.implementation.createHTMLDocument('');
+      fakeDoc.open = () => fakeDoc;
+      fakeDoc.write = (html) => {
+        const m = String(html || '').match(/blob:https?:\/\/[^\s"'<>]+/i);
+        if (m) handleUrl(m[0]);
+      };
+      fakeDoc.writeln = fakeDoc.write;
+      fakeDoc.close = () => {};
+
       const locStub = {
         _href: 'about:blank',
         get href() { return this._href; },
         set href(v) { this._href = String(v || ''); handleUrl(this._href); },
         assign(v) { this.href = v; },
         replace(v) { this.href = v; },
+        toString() { return this._href; },
       };
+
       return {
         closed: false,
+        opener: window,
+        document: fakeDoc,
         focus() {},
         blur() {},
         close() { this.closed = true; },
-        document: { open() {}, write() {}, close() {} },
+        resizeTo() {},
+        moveTo() {},
+        addEventListener() {},
+        removeEventListener() {},
+        postMessage() {},
         get location() { return locStub; },
         set location(v) { locStub.href = v; },
       };
