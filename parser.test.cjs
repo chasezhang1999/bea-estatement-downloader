@@ -9,6 +9,8 @@ const {
   formatAccountPrefix,
   createFilenameAllocator,
   isPdfBuffer,
+  isConfirmButtonLabel,
+  listMatchesYear,
 } = require('./bea-estatement-downloader.user.js');
 
 test('parseDateLabel handles BEA Chinese and English date strings', () => {
@@ -70,4 +72,18 @@ test('isPdfBuffer verifies %PDF- magic header (including with leading banner) an
 test('cleanText and sanitizeFilenamePart strip illegal chars', () => {
   assert.equal(cleanText('  World\u00a0Card  '), 'World Card');
   assert.equal(sanitizeFilenamePart('A/B:C*D?'), 'A-B-C-D');
+});
+
+test('isConfirmButtonLabel matches Traditional/Simplified/English filter confirm labels', () => {
+  assert.equal(isConfirmButtonLabel('確定'), true);
+  assert.equal(isConfirmButtonLabel('确定'), true);
+  assert.equal(isConfirmButtonLabel('Confirm'), true);
+  assert.equal(isConfirmButtonLabel('清除'), false);
+  assert.equal(isConfirmButtonLabel('搜尋和篩選'), false);
+});
+
+test('listMatchesYear guards against stale list from another year', () => {
+  assert.equal(listMatchesYear([{ dateStr: '2025-12-05' }], '2025'), true);
+  assert.equal(listMatchesYear([{ dateStr: '2026-11-05' }], '2025'), false);
+  assert.equal(listMatchesYear([], '2024'), true);
 });

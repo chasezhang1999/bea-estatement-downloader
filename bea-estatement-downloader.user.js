@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         东亚银行电子结单批量下载
 // @namespace    chase.bea-estatement-downloader
-// @version      0.1.2
+// @version      0.1.3
 // @description  在东亚银行（BEA Online）「查阅电子结单/电子通知书」页面批量串行下载 PDF，拦截预览弹窗直接落盘，支持跨年份下载、一键下载最新与全部账户各自最新结单。
 // @license      MIT
 // @match        https://online.hkbea.com/onlinebanking/*
@@ -148,6 +148,17 @@
     return false;
   }
 
+  const CONFIRM_BTN_RE = /^(確定|确定|確認|确认|搜尋|搜索|套用|查詢|查询|Search|Apply|Confirm|OK)$/i;
+
+  function isConfirmButtonLabel(text) {
+    return CONFIRM_BTN_RE.test(cleanText(text));
+  }
+
+  function listMatchesYear(items, year) {
+    if (!year || !items || items.length === 0) return true;
+    return items.some((it) => String(it.dateStr || '').startsWith(year));
+  }
+
   // Export pure helpers for Node.js unit tests without affecting browser runtime.
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
@@ -159,6 +170,8 @@
       formatAccountPrefix,
       createFilenameAllocator,
       isPdfBuffer,
+      isConfirmButtonLabel,
+      listMatchesYear,
     };
     return;
   }
@@ -561,7 +574,26 @@
 
   function getDisplayedYear() {
     const dr = document.querySelector('.date-result');
-    return extractResultYear(dr?.textContent || '');
+    const fromResult = extractResultYear(dr?.textContent || '');
+    if (fromResult) return fromResult;
+    const sel = document.querySelector('.dropdown-box:not(.acct-select) .dropdown-selection');
+    return extractResultYear(sel?.textContent || '');
+  }
+
+  function getActiveTabLabel() {
+    const activeTabs = [...document.querySelectorAll('.round-tab.active, [role="tab"][aria-selected="true"], button.active')]
+      .filter((el) => !el.closest(`#${BAR_ID}`) && !el.closest('.item-content'))
+      .map((el) => cleanText(el.textContent))
+      .filter(Boolean);
+    if (activeTabs.length > 0) return activeTabs[0];
+    // Fallback: BEA top Electronic Statement / Advice pill tabs
+    const pills = [...document.querySelectorAll('button, [role="button"], p, div')].filter((el) => {
+      if (el.children.length > 1 || el.closest(`#${BAR_ID}`)) return false;
+      const t = cleanText(el.textContent);
+      return /^(電子結單|电子结单|e-Statement|電子通知書|电子通知书|e-Advice)$/i.test(t);
+    });
+    const active = pills.find((el) => /active|brand|primary|selected/i.test(el.className) || el.getAttribute('aria-selected') === 'true');
+    return active ? cleanText(active.textContent) : '';
   }
 
   function readStatementItems() {
@@ -699,7 +731,7 @@
     if (items.length > 0) return items;
     const { yearBox } = await ensureFilterPanelOpen(signal);
     if (!yearBox) return [];
-    const trigger = yearBox.querySelector('.acct-dp-label, .dropdown-label, .select-box, [role="button"], [role="combobox"], input')
+    const trigger = yearBox.querySelector('.dropdown-wrapper, .dropdown-selection, .acct-dp-label, .dropdown-label, .select-box, [role="button"], [role="combobox"], input')
       || yearBox.firstElementChild
       || yearBox;
     trigger.click();
@@ -712,13 +744,25 @@
 
   function findFilterConfirmButton() {
     const yearBox = findYearDropdownBox();
-    const filterRoot = yearBox?.closest('form, .filter-box, .search-box, [data-v-d8db1136]') || yearBox?.parentElement?.parentElement;
-    if (!filterRoot) return null;
+    if (!yearBox) return null;
     const toggle = findFilterToggle();
-    const candidates = [...filterRoot.querySelectorAll('button, [role="button"]')].filter(
-      (el) => el.offsetParent !== null && el !== toggle && !el.contains(toggle)
-    );
-    return candidates.find((el) => /^(搜尋|搜索|套用|確認|确定|查詢|查询|Search|Apply|Confirm)$/i.test(cleanText(el.textContent))) || null;
+    let scope = yearBox.parentElement;
+    for (let depth = 0; depth < 6 && scope && scope !== document.body; depth++) {
+      const candidates = [...scope.querySelectorAll('button, [role="button"], div, p, span')].filter((el) => {
+        if (el.offsetParent === null) return false;
+        if (el.closest(`#${BAR_ID}`)) return false;
+        if (toggle && (el === toggle || el.contains(toggle))) return false;
+        if (el.children.length > 2) return false;
+        return isConfirmButtonLabel(el.textContent);
+      });
+      if (candidates.length > 0) {
+        const best = candidates.find((el) => el.tagName === 'BUTTON' || el.getAttribute('role') === 'button')
+          || candidates[candidates.length - 1];
+        return best.closest('button, [role="button"]') || best;
+      }
+      scope = scope.parentElement;
+    }
+    return null;
   }
 
   async function selectYearAndWait(year, signal) {
@@ -730,15 +774,17 @@
     const prevSeq = runtime.listSeq;
     target.click();
 
-    // Some BEA builds auto-query on year click; others need clicking Confirm/Search.
-    const autoLoaded = await waitForListXhr(prevSeq, 650, signal);
-    if (!autoLoaded) {
+    // Some BEA builds auto-query on year click; others require clicking「確定」.
+    let loaded = await waitForListXhr(prevSeq, 450, signal);
+    if (!loaded) {
       const confirmBtn = findFilterConfirmButton();
-      if (confirmBtn) {
-        confirmBtn.click();
+      if (!confirmBtn) {
+        return false;
       }
-      await waitForListXhr(prevSeq, LIST_LOAD_TIMEOUT_MS, signal);
+      confirmBtn.click();
+      loaded = await waitForListXhr(prevSeq, LIST_LOAD_TIMEOUT_MS, signal);
     }
+    if (!loaded) return false;
     await sleep(380, signal);
     return true;
   }
@@ -749,6 +795,16 @@
   let activeTask = null; // 'selected' | 'allYears' | 'latest' | 'allAccounts' | null
   let abortController = null;
   let ui = null;
+  let lastContextKey = '';
+
+  function getViewContextKey() {
+    const acc = getCurrentAccountInfo().key;
+    const tab = getActiveTabLabel();
+    const year = getDisplayedYear();
+    const items = readStatementItems();
+    const sig = `${items.length}:${items[0]?.dateStr || ''}:${items[0]?.docType || ''}`;
+    return `${acc}|${tab}|${year}|${sig}`;
+  }
 
   function buildToolbar() {
     injectStyles();
@@ -947,6 +1003,12 @@
 
     if (!activeTask) {
       decorateRows();
+      const ctxKey = getViewContextKey();
+      if (lastContextKey && ctxKey !== lastContextKey && ui.statusText.textContent) {
+        ui.statusText.textContent = '';
+        ui.statusText.className = 'bea-dl-status';
+      }
+      lastContextKey = ctxKey;
     }
     syncUI();
   }
@@ -970,6 +1032,7 @@
       activeTask = null;
       abortController = null;
       decorateRows();
+      lastContextKey = getViewContextKey();
       syncUI();
     }
   }
@@ -1057,6 +1120,8 @@
       let failCount = 0;
       let yearsChecked = 0;
       let consecutiveErrors = 0;
+      let consecutiveEmptyYears = 0;
+      let hasFoundAnyData = false;
       let stoppedEarlyReason = '';
       let openedFilterByUs = false;
 
@@ -1066,33 +1131,42 @@
         openedFilterByUs = openedByUs;
 
         const yearItems = await ensureYearDropdownOpen(signal);
-        const years = [...new Set(yearItems.map((el) => extractYearText(el.textContent)).filter(Boolean))];
+        const years = [...new Set(yearItems.map((el) => extractYearText(el.textContent)).filter(Boolean))]
+          .sort((a, b) => Number(b) - Number(a));
         if (years.length === 0) {
           throw new Error('未在「搜尋和篩選」中找到年份选项');
         }
 
-        // Order current year first so we start downloading immediately.
-        const orderedYears = [...years];
-        if (origYear) {
-          const idx = orderedYears.indexOf(origYear);
-          if (idx > 0) {
-            orderedYears.splice(idx, 1);
-            orderedYears.unshift(origYear);
-          }
-        }
-
-        for (const year of orderedYears) {
+        for (const year of years) {
           if (signal.aborted || stoppedEarlyReason) break;
           if (getDisplayedYear() !== year) {
             ui.statusText.textContent = `切换到 ${year} 年…`;
             const ok = await selectYearAndWait(year, signal);
-            if (!ok) continue;
+            if (!ok) {
+              stoppedEarlyReason = `切换到 ${year} 年未生效，已停止`;
+              break;
+            }
             decorateRows();
           }
 
           yearsChecked++;
           const items = readStatementItems();
-          if (items.length === 0) continue;
+          if (items.length === 0) {
+            consecutiveEmptyYears++;
+            if (hasFoundAnyData && consecutiveEmptyYears >= 2) {
+              break;
+            }
+            continue;
+          }
+
+          // Guard against re-downloading stale rows if the bank list did not switch to target year.
+          if (!listMatchesYear(items, year)) {
+            stoppedEarlyReason = `${year} 年列表未刷新，已停止避免重复下载`;
+            break;
+          }
+
+          hasFoundAnyData = true;
+          consecutiveEmptyYears = 0;
 
           for (let i = 0; i < items.length; i++) {
             if (signal.aborted) break;
